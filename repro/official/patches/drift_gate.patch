@@ -1,0 +1,97 @@
+diff --git a/skillopt/engine/trainer.py b/skillopt/engine/trainer.py
+--- a/skillopt/engine/trainer.py
++++ b/skillopt/engine/trainer.py
+@@ -1108,18 +1108,30 @@ class ReflACTTrainer:
+         # Phase-1 SELECTION-FIX: accept-predicate mode. 'strict' (default) =
+         # official scalar gate (cand mean > incumbent mean). 'paired' = per-item
+         # paired diff>0 on the fixed D_sel; 'paired_sig' = also require sign-test
+-        # p < gate_alpha. Only the accept predicate changes (faithful).
++        # p < gate_alpha. 'drift' = lever-2 L3 drift-aware gate (qd.drift_guard):
++        # accept iff fixes - dg_lambda*regressions > 0 AND Acr <= dg_tau on the
++        # SAME per-item D_sel. dg_lambda=1, dg_tau=1 gives the same accept action
++        # as 'strict' on hard 0/1 grades. Only the accept predicate changes (faithful).
+         gate_select = str(cfg.get("gate_select", "strict")).strip().lower()
+-        if gate_select not in {"strict", "paired", "paired_sig"}:
++        if gate_select not in {"strict", "paired", "paired_sig", "drift"}:
+             raise ValueError(
+                 f"evaluation.gate_select must be 'strict' | 'paired' | "
+-                f"'paired_sig', got {gate_select!r}"
++                f"'paired_sig' | 'drift', got {gate_select!r}"
+             )
+         gate_alpha = float(cfg.get("gate_alpha", 0.05))
+         if not 0.0 < gate_alpha < 1.0:
+             raise ValueError(
+                 f"evaluation.gate_alpha must be in (0, 1), got {gate_alpha}"
+             )
++        # Lever-2 L3 drift-guard knobs (only validated/used when gate_select='drift',
++        # so a template config carrying dg_* with a non-drift gate is not rejected).
++        dg_lambda = float(cfg.get("dg_lambda", 1.0))
++        dg_tau = float(cfg.get("dg_tau", 1.0))
++        if gate_select == "drift":
++            if dg_lambda < 1.0:
++                raise ValueError(f"evaluation.dg_lambda must be >= 1.0, got {dg_lambda}")
++            if not 0.0 < dg_tau <= 1.0:
++                raise ValueError(f"evaluation.dg_tau must be in (0, 1], got {dg_tau}")
+         print(
+             f"  [gate] metric={gate_metric}"
+             + (
+@@ -1131,6 +1143,7 @@ class ReflACTTrainer:
+         print(
+             f"  [gate] select={gate_select}"
+             + (f" alpha={gate_alpha}" if gate_select == "paired_sig" else "")
++            + (f" lambda={dg_lambda} tau={dg_tau}" if gate_select == "drift" else "")
+         )
+         slow_gate_with_selection = bool(
+             cfg.get("slow_update_gate_with_selection", False)
+@@ -2513,6 +2526,37 @@ class ReflACTTrainer:
+                         # Per-item grades unavailable (e.g. resume from history):
+                         # keep the strict decision this step, record the fallback.
+                         gate_diag["fallback"] = "missing_per_item_strict"
++                elif gate_select == "drift":
++                    # Lever-2 L3 drift-aware gate — mirrors the paired branch but
++                    # uses qd.drift_guard (asymmetric lam + Acr cap). Same per-item
++                    # D_sel cache; never touches D_test.
++                    cand_items = sel_per_item.get(cand_hash)
++                    cur_items = sel_per_item.get(skill_hash(current_skill))
++                    best_items = sel_per_item.get(skill_hash(best_skill))
++                    if cand_items and cur_items and best_items:
++                        from qd.drift_guard import drift_gate_action
++                        drift_action, drift_diag = drift_gate_action(
++                            cand_items, cur_items, best_items,
++                            lam=dg_lambda, tau=dg_tau, alpha=gate_alpha,
++                        )
++                        gate = gate_result_for_action(
++                            drift_action,
++                            candidate_skill=candidate_skill,
++                            cand_score=cand_gate_score,
++                            current_skill=current_skill,
++                            current_score=current_score,
++                            best_skill=best_skill,
++                            best_score=best_score,
++                            best_step=best_step,
++                            global_step=global_step,
++                        )
++                        gate_diag.update(drift_diag)
++                    else:
++                        print(
++                            "    [gate drift] per-item D_sel unavailable "
++                            "-> strict fallback this step"
++                        )
++                        gate_diag["fallback"] = "missing_per_item_strict"
+                 gate_diag["pairgate_action"] = gate.action
+                 gate_diag["flip"] = (
+                     ("accept" in rawmean_gate.action) != ("accept" in gate.action)
+diff --git a/skillopt/config.py b/skillopt/config.py
+--- a/skillopt/config.py
++++ b/skillopt/config.py
+@@ -144,6 +144,9 @@
+     "evaluation.gate_mixed_weight": "gate_mixed_weight",
+     # Phase-1 SELECTION-FIX paired-difference gate (default strict = faithful).
+     "evaluation.gate_select": "gate_select",
+     "evaluation.gate_alpha": "gate_alpha",
++    # Lever-2 L3 drift-aware gate knobs (only used when gate_select='drift').
++    "evaluation.dg_lambda": "dg_lambda",
++    "evaluation.dg_tau": "dg_tau",
+     "evaluation.sel_env_num": "sel_env_num",
+     "evaluation.test_env_num": "test_env_num",
+     "evaluation.eval_test": "eval_test",

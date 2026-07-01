@@ -1,0 +1,311 @@
+--- a/skillopt/engine/trainer.py
++++ b/skillopt/engine/trainer.py
+@@ -65,6 +65,62 @@
+ from skillopt.utils import compute_score, skill_hash
+ 
+ 
++# ── Beam-K structured proposal roles ───────────────────────────────────────────
++# For beam_proposal="structured", candidate k uses BEAM_ROLES[k % len] — a role
++# suffix appended to the env's base analyst (error+success) system prompts so each
++# of the K proposals analyzes the SAME shared rollout evidence through a distinct
++# revision lens. Diversity is by ROLE, not just by sampling seed. Behavior-
++# preserving for beam_proposal="seed" (default) and beam_width==1 (roles unused).
++BEAM_ROLES = [
++    {
++        "name": "conservative-anti-regression",
++        "suffix": (
++            "\n\n## Proposal Role: CONSERVATIVE ANTI-REGRESSION\n"
++            "For THIS candidate, act as the conservative reviser. Propose only "
++            "minimal, low-risk edits that are very unlikely to regress any "
++            "currently-passing behavior. Prefer narrowly-scoped guards, "
++            "clarifications, and clear-cut bug fixes over broad changes. Avoid "
++            "speculative generalizations and large rewrites. When uncertain, "
++            "propose fewer and smaller edits."
++        ),
++    },
++    {
++        "name": "frequent-failure-pattern",
++        "suffix": (
++            "\n\n## Proposal Role: FREQUENT FAILURE PATTERN\n"
++            "For THIS candidate, act as the failure-pattern reviser. Identify the "
++            "single most FREQUENT, repeated failure mode across the trajectories "
++            "and target it directly with well-supported edits. Prioritize fixing "
++            "the most common recurring error over scattered one-off fixes. Name "
++            "the recurring pattern explicitly in your reasoning."
++        ),
++    },
++    {
++        "name": "aggressive-procedural-rewrite",
++        "suffix": (
++            "\n\n## Proposal Role: AGGRESSIVE PROCEDURAL REWRITE\n"
++            "For THIS candidate, act as the aggressive reviser. Do not limit "
++            "yourself to small patches: restructure the skill's procedure into "
++            "clearer, more deterministic, step-by-step instructions. Add explicit "
++            "algorithms and decision rules, fix ambiguous or out-of-order "
++            "guidance, and make bold structural changes when they would improve "
++            "reliability — even if the edits are large."
++        ),
++    },
++    {
++        "name": "success-preserving-generalization",
++        "suffix": (
++            "\n\n## Proposal Role: SUCCESS-PRESERVING GENERALIZATION\n"
++            "For THIS candidate, act as the generalization reviser. Extract what "
++            "made the SUCCESSFUL trajectories work and generalize it into "
++            "reusable, broadly-applicable guidance, while explicitly PRESERVING "
++            "the steps that already succeed. Favor edits that lift a general "
++            "principle without overfitting to a single task or example."
++        ),
++    },
++]
++
++
+ # ── Beam-K parallel rollout helper ─────────────────────────────────────────────
+ 
+ def _run_rollouts_parallel(items: list, fn) -> list:
+@@ -753,12 +809,24 @@
+         beam_screen = str(cfg.get("beam_screen", "none") or "none").strip().lower()
+         beam_seed_offset = int(cfg.get("beam_seed_offset", 1000) or 1000)
+         beam_probe_n = int(cfg.get("beam_probe_n", 8) or 8)
++        beam_proposal = str(cfg.get("beam_proposal", "seed") or "seed").strip().lower()
++        beam_screen_keep = int(cfg.get("beam_screen_keep", 0) or 0)
+         if beam_width < 1:
+             raise ValueError(f"optimizer.beam_width must be >= 1, got {beam_width}")
+-        if beam_screen not in {"none", "hash", "behavior"}:
++        if beam_screen not in {"none", "hash", "behavior", "probe_topk"}:
++            raise ValueError(
++                "optimizer.beam_screen must be 'none' | 'hash' | 'behavior' | "
++                f"'probe_topk', got {beam_screen!r}"
++            )
++        if beam_proposal not in {"seed", "structured"}:
++            raise ValueError(
++                "optimizer.beam_proposal must be 'seed' | 'structured', "
++                f"got {beam_proposal!r}"
++            )
++        if beam_screen == "probe_topk" and beam_screen_keep < 1:
+             raise ValueError(
+-                "optimizer.beam_screen must be 'none' | 'hash' | 'behavior', "
+-                f"got {beam_screen!r}"
++                "optimizer.beam_screen='probe_topk' requires beam_screen_keep>=1, "
++                f"got {beam_screen_keep}"
+             )
+         if batch_size <= 0:
+             raise ValueError(f"batch_size must be positive, got {batch_size}")
+@@ -1449,9 +1517,34 @@
+ 
+                     print(
+                         f"    [2-5/6 BEAM] width={beam_width} screen={beam_screen} "
++                        f"proposal={beam_proposal} "
+                         f"(budget={edit_budget}, seed_offset={beam_seed_offset})"
+                     )
+ 
++                    # ── Structured proposal roles (optional) ─────────────────
++                    # seed-mode (default) → beam_role_prompts=None; diversity is by
++                    # seed_k only. structured → candidate k gets BEAM_ROLES[k]'s role
++                    # suffix appended to the env's base analyst (error+success)
++                    # prompts, so the K proposals analyze the SAME shared rollout
++                    # through distinct revision lenses.
++                    beam_role_prompts = None
++                    if beam_proposal == "structured":
++                        from skillopt.prompts import load_prompt
++                        _role_err = adapter.get_error_minibatch_prompt() or load_prompt("analyst_error")
++                        _role_succ = adapter.get_success_minibatch_prompt() or load_prompt("analyst_success")
++                        beam_role_prompts = [
++                            {
++                                "name": BEAM_ROLES[k % len(BEAM_ROLES)]["name"],
++                                "error_system": _role_err + BEAM_ROLES[k % len(BEAM_ROLES)]["suffix"],
++                                "success_system": _role_succ + BEAM_ROLES[k % len(BEAM_ROLES)]["suffix"],
++                            }
++                            for k in range(beam_width)
++                        ]
++                        print(
++                            f"    [beam structured] roles="
++                            f"{[r['name'] for r in beam_role_prompts]}"
++                        )
++
+                     # ── Per-candidate proposal loop (shared evidence) ────────
+                     # Behavior-preserving parallelization (acceleration branch).
+                     # Each candidate's reflect→merge→rank→apply is independent:
+@@ -1471,6 +1564,12 @@
+                         os.makedirs(cand_dir, exist_ok=True)
+ 
+                         # ② REFLECT (seed_k) on the shared rollout ───────────
++                        # structured mode injects the per-candidate role system
++                        # prompts; seed mode leaves them absent (default analysts).
++                        _role_kwargs = {}
++                        if beam_role_prompts is not None:
++                            _role_kwargs["error_system"] = beam_role_prompts[k]["error_system"]
++                            _role_kwargs["success_system"] = beam_role_prompts[k]["success_system"]
+                         raw_patches_k = adapter.reflect(
+                             beam_rollout_results, current_skill, cand_dir,
+                             prediction_dir=beam_pred_dir,
+@@ -1478,6 +1577,7 @@
+                             random_seed=seed_k,
+                             step_buffer_context=beam_step_buffer_context,
+                             meta_skill_context=active_meta_skill,
++                            **_role_kwargs,
+                         )
+                         fp_k, sp_k = _normalise_patches(raw_patches_k, update_mode=update_mode)
+                         if not fp_k and not sp_k:
+@@ -1520,13 +1620,15 @@
+                             with open(os.path.join(cand_dir, "edit_apply_report.json"), "w") as f:
+                                 json.dump(apply_report_k, f, indent=2, ensure_ascii=False)
+                         cand_hash_k = skill_hash(cand_skill_k)
++                        _role_name = beam_role_prompts[k]["name"] if beam_role_prompts else "seed"
+                         print(
+-                            f"      [beam k={k}] seed={seed_k} "
++                            f"      [beam k={k}] role={_role_name} seed={seed_k} "
+                             f"merged={n_merged_k} ranked={len(ranked_items_k)} "
+                             f"hash={cand_hash_k} len={len(cand_skill_k)}"
+                         )
+                         return {
+                             "k": k,
++                            "role": _role_name,
+                             "skill": cand_skill_k,
+                             "hash": cand_hash_k,
+                             "ranked_patch": ranked_k,
+@@ -1582,8 +1684,10 @@
+ 
+                     # ── SCREEN → survivors ───────────────────────────────────
+                     # none: keep all (distinct by list position); hash: dedup by
+-                    # skill_hash; behavior: train-probe descriptor dedup.
++                    # skill_hash; behavior: train-probe descriptor dedup;
++                    # probe_topk: train-probe SCORE → keep top beam_screen_keep.
+                     t_screen = time.time()
++                    beam_n_probe_rollouts = 0
+                     if beam_screen == "none":
+                         survivors = list(beam_cands)
+                     elif beam_screen == "hash":
+@@ -1594,6 +1698,43 @@
+                                 continue
+                             seen_h.add(c["hash"])
+                             survivors.append(c)
++                    elif beam_screen == "probe_topk":
++                        # Cheap train-probe SCORE screen (e.g. 8 → top-4): probe each
++                        # candidate on beam_probe_n TRAIN items (never test), score by
++                        # hard accuracy, keep the top beam_screen_keep (ties → lowest
++                        # k); only survivors get the full sel-eval. n_proposed counts
++                        # all K; n_screened = dropped; n_scored/effective_width = kept.
++                        keep = min(beam_screen_keep, len(beam_cands))
++                        probe_items = list(beam_train_env)[:beam_probe_n]
++
++                        def _probe_score_one(c):
++                            probe_dir = os.path.join(
++                                step_dir, f"beam_k{c['k']}", "probe",
++                            )
++                            return compute_score(
++                                adapter.rollout(probe_items, c["skill"], probe_dir)
++                            )
++
++                        probe_scored = _run_rollouts_parallel(beam_cands, _probe_score_one)
++                        for c, (p_hard, p_soft) in zip(beam_cands, probe_scored):
++                            target_probe_rollouts += len(probe_items)
++                            c["probe_hard"] = p_hard
++                            c["probe_soft"] = p_soft
++                        beam_n_probe_rollouts = len(beam_cands) * len(probe_items)
++                        # Top-keep by probe hard (ties → lowest k); survivors stay in
++                        # proposal (k) order for deterministic downstream selection.
++                        kept_ks = {
++                            c["k"] for c in sorted(
++                                beam_cands, key=lambda c: (-c["probe_hard"], c["k"]),
++                            )[:keep]
++                        }
++                        survivors = [c for c in beam_cands if c["k"] in kept_ks]
++                        for c in beam_cands:
++                            print(
++                                f"      [beam probe k={c['k']}] "
++                                f"probe_hard={c['probe_hard']:.4f}"
++                                f"{'  [KEPT]' if c['k'] in kept_ks else '  [screened]'}"
++                            )
+                     else:  # behavior
+                         # Train-probe each candidate on beam_probe_n train items →
+                         # trajectory descriptor → behavior-dedup (drop collisions).
+@@ -1640,6 +1781,7 @@
+                             if c["hash"] in kept_hashes and c["hash"] not in used_hashes:
+                                 survivors.append(c)
+                                 used_hashes.add(c["hash"])
++                        beam_n_probe_rollouts = len(beam_cands) * len(probe_items)
+ 
+                     step_rec["n_screened"] = len(beam_cands) - len(survivors)
+                     step_rec["timing"]["screen_s"] = round(time.time() - t_screen, 1)
+@@ -1715,10 +1857,8 @@
+                     step_rec["winner_rank"] = best_cand["k"]
+                     step_rec["beam"] = {
+                         "n_proposed": step_rec["n_proposed"],
+-                        # behavior screen probes EVERY proposed candidate (then dedups).
+-                        "n_probe_rollouts": (
+-                            len(beam_cands) * len(probe_items) if beam_screen == "behavior" else 0
+-                        ),
++                        # behavior + probe_topk screens probe EVERY proposed candidate.
++                        "n_probe_rollouts": beam_n_probe_rollouts,
+                         "n_screened": step_rec["n_screened"],
+                         "n_scored": step_rec["n_scored"],
+                         "effective_width": step_rec["effective_width"],
+@@ -1728,7 +1868,9 @@
+                         "candidates": [
+                             {
+                                 "k": c["k"],
++                                "role": c.get("role", "seed"),
+                                 "hash": c["hash"],
++                                "probe_hard": c.get("probe_hard"),
+                                 "sel_hard": c.get("sel_hard"),
+                                 "sel_soft": c.get("sel_soft"),
+                                 "gate_score": c.get("gate_score"),
+@@ -2493,6 +2635,8 @@
+         beam_summary = {
+             "beam_width": beam_width,
+             "beam_screen": beam_screen,
++            "beam_proposal": beam_proposal,
++            "beam_screen_keep": beam_screen_keep,
+             "beam_seed_offset": beam_seed_offset,
+             "beam_probe_n": beam_probe_n,
+             "target_train_rollouts": target_train_rollouts,
+--- a/skillopt/config.py
++++ b/skillopt/config.py
+@@ -126,6 +126,8 @@
+     "optimizer.beam_screen": "beam_screen",
+     "optimizer.beam_seed_offset": "beam_seed_offset",
+     "optimizer.beam_probe_n": "beam_probe_n",
++    "optimizer.beam_proposal": "beam_proposal",
++    "optimizer.beam_screen_keep": "beam_screen_keep",
+     "evaluation.use_gate": "use_gate",
+     "evaluation.gate_metric": "gate_metric",
+     "evaluation.gate_mixed_weight": "gate_mixed_weight",
+--- a/configs/spreadsheetbench/default.yaml
++++ b/configs/spreadsheetbench/default.yaml
+@@ -20,7 +20,9 @@
+   beam_width: 1            # K proposals per step (1 = official SkillOpt)
+   beam_screen: none        # none | hash | behavior (survivor screen before sel-eval)
+   beam_seed_offset: 1000   # reflect seed spacing per candidate: seed_k = batch_seed + k*offset
+-  beam_probe_n: 8          # train-probe items for the behavior-descriptor screen
++  beam_probe_n: 8          # train-probe items for the behavior-descriptor / probe_topk screen
++  beam_proposal: seed      # seed | structured — structured = role-specialized proposals (k4-structured arm)
++  beam_screen_keep: 0      # probe_topk: keep top-N survivors by cheap train-probe score (0 = keep all)
+ 
+ evaluation:
+   sel_env_num: 0
+--- a/skillopt/envs/spreadsheetbench/adapter.py
++++ b/skillopt/envs/spreadsheetbench/adapter.py
+@@ -169,6 +169,11 @@
+         random_seed = kwargs.get("random_seed")
+         step_buffer_context = kwargs.get("step_buffer_context", "")
+         meta_skill_context = kwargs.get("meta_skill_context", "")
++        # Beam-K structured proposals: an optional per-candidate role system
++        # prompt overrides the default analyst prompts. Absent (None/missing) =
++        # default behavior, so K=1 and seed-mode beam are unchanged.
++        error_system = kwargs.get("error_system") or self.get_error_minibatch_prompt()
++        success_system = kwargs.get("success_system") or self.get_success_minibatch_prompt()
+ 
+         return run_minibatch_reflect(
+             results=results,
+@@ -180,8 +185,8 @@
+             minibatch_size=self.minibatch_size,
+             edit_budget=self.edit_budget,
+             random_seed=random_seed,
+-            error_system=self.get_error_minibatch_prompt(),
+-            success_system=self.get_success_minibatch_prompt(),
++            error_system=error_system,
++            success_system=success_system,
+             step_buffer_context=step_buffer_context,
+             meta_skill_context=meta_skill_context,
+             update_mode=getattr(self, "_cfg", {}).get("skill_update_mode", "patch"),

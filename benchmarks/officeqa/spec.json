@@ -1,0 +1,23 @@
+{
+  "name": "officeqa",
+  "task_file": "data/raw/officeqa/tasks.jsonl",
+  "output_dir": "outputs/officeqa",
+  "command": [
+    "<python>",
+    "repro/official/run_ssb_official.py",
+    "--mode",
+    "full",
+    "--env",
+    "officeqa",
+    "--gate",
+    "sage",
+    "--sage-loss-weight",
+    "2",
+    "--sage-regression-tau",
+    "1",
+    "--tag",
+    "officeqa_sage"
+  ],
+  "env": {},
+  "description": "Reproducible launcher scaffold for OfficeQA tasks."
+}

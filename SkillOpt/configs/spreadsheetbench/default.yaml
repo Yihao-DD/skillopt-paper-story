@@ -1,0 +1,43 @@
+_base_: ../_base_/default.yaml
+
+model:
+  reasoning_effort: medium
+
+train:
+  train_size: 80
+  batch_size: 40
+  accumulation: 1
+
+gradient:
+  minibatch_size: 8
+  merge_batch_size: 8
+
+optimizer:
+  learning_rate: 4
+  # Guarded Beam-K (Phase 2) — best-of-K proposal width inside the official
+  # schedule. Defaults below are behavior-preserving: beam_width=1 ⇒ byte/behavior
+  # identical to official SkillOpt (the 0.507 baseline). See repro/official/BEAM-K-plan.md.
+  beam_width: 1            # K proposals per step (1 = official SkillOpt)
+  beam_screen: none        # none | hash | behavior (survivor screen before sel-eval)
+  beam_seed_offset: 1000   # reflect seed spacing per candidate: seed_k = batch_seed + k*offset
+  beam_probe_n: 8          # train-probe items for the behavior-descriptor / probe_topk screen
+  beam_proposal: seed      # seed | structured — structured = role-specialized proposals (k4-structured arm)
+  beam_screen_keep: 0      # probe_topk: keep top-N survivors by cheap train-probe score (0 = keep all)
+
+evaluation:
+  sel_env_num: 0
+  test_env_num: 0
+
+env:
+  name: spreadsheetbench
+  skill_init: skillopt/envs/spreadsheetbench/skills/initial.md
+  split_mode: split_dir
+  split_dir: data/spreadsheetbench_split
+  data_path: ""
+  split_output_dir: ""
+  data_root: data/spreadsheetbench_verified_400
+  mode: multi
+  max_turns: 30
+  max_completion_tokens: 16384
+  exec_timeout: 600
+  workers: 24

@@ -1,0 +1,16 @@
+# Frozen target/optimizer for SAGE validation runs (red line P2).
+# Pin the model snapshot + decoding so runs are reproducible.
+model: base-chat
+provider: openai            # OpenAI-compatible, https://api.openai.com/v1
+date: 2026-06-08
+decoding:
+  target_temperature: 0        # -> TARGET_TEMPERATURE (frozen → reproducible eval)
+  target_seed: 42              # -> TARGET_SEED
+  optimizer_temperature: 0.8   # -> OPTIMIZER_TEMPERATURE (diverse variation; no seed)
+  max_completion_tokens: 4096
+roles:
+  target: base-chat
+  optimizer: base-chat
+notes: >
+  Determinism via the fork's azure_openai._chat_impl temperature/seed env support
+  (fork commit after 05a023c). model seed is best-effort, not bit-exact.

@@ -1,0 +1,1128 @@
+--- a/skillopt/engine/trainer.py
++++ b/skillopt/engine/trainer.py
+@@ -21,6 +21,7 @@
+ import re
+ import time
+ from collections import defaultdict
++from concurrent.futures import ThreadPoolExecutor, as_completed
+ 
+ from skillopt.datasets.base import BatchSpec
+ from skillopt.envs.base import EnvAdapter
+@@ -62,6 +63,36 @@
+     set_optimizer_deployment,
+ )
+ from skillopt.utils import compute_score, skill_hash
++
++
++# ── Beam-K parallel rollout helper ─────────────────────────────────────────────
++
++def _run_rollouts_parallel(items: list, fn) -> list:
++    """Run ``fn(item)`` for every item concurrently; return results in INPUT order.
++
++    Used by the guarded Beam-K block to evaluate the per-step candidates'
++    selection / probe rollouts in parallel instead of one after another. Each
++    ``fn`` call is an ``adapter.rollout`` that (a) only reads the shared,
++    read-only item list, (b) writes to its OWN per-candidate ``out_dir``, and
++    (c) spawns its own ``max_api_workers`` pool internally. That per-item work
++    is already run concurrently by the baseline batch runner, so this merely
++    raises concurrency from ``workers`` to ``len(items) * workers`` — no new
++    thread-safety surface. Results are placed by index, so ordering is
++    deterministic regardless of completion order, and exceptions propagate
++    (no silent swallow), exactly matching the serial loop.
++    """
++    n = len(items)
++    if n == 0:
++        return []
++    if n == 1:
++        # Single candidate: run inline, no pool — identical to the serial path.
++        return [fn(items[0])]
++    results: list = [None] * n
++    with ThreadPoolExecutor(max_workers=n) as ex:
++        fut_to_idx = {ex.submit(fn, it): i for i, it in enumerate(items)}
++        for fut in as_completed(fut_to_idx):
++            results[fut_to_idx[fut]] = fut.result()
++    return results
+ 
+ 
+ # ── Patch normalization ───────────────────────────────────────────────────────
+@@ -713,10 +744,40 @@
+         if rewrite_reasoning_effort == "":
+             rewrite_reasoning_effort = None
+         rewrite_max_completion_tokens = int(cfg.get("rewrite_max_completion_tokens", 64000))
++        # ── Guarded Beam-K (Phase 2) ─────────────────────────────────────
++        # Best-of-K proposal width inside the official schedule. Defaults are
++        # behavior-preserving: beam_width=1 ⇒ identical to official SkillOpt.
++        # See repro/official/BEAM-K-plan.md. The K-loop is gated on
++        # `beam_width == 1` below so the K=1 path is provably the original code.
++        beam_width = int(cfg.get("beam_width", 1) or 1)
++        beam_screen = str(cfg.get("beam_screen", "none") or "none").strip().lower()
++        beam_seed_offset = int(cfg.get("beam_seed_offset", 1000) or 1000)
++        beam_probe_n = int(cfg.get("beam_probe_n", 8) or 8)
++        if beam_width < 1:
++            raise ValueError(f"optimizer.beam_width must be >= 1, got {beam_width}")
++        if beam_screen not in {"none", "hash", "behavior"}:
++            raise ValueError(
++                "optimizer.beam_screen must be 'none' | 'hash' | 'behavior', "
++                f"got {beam_screen!r}"
++            )
+         if batch_size <= 0:
+             raise ValueError(f"batch_size must be positive, got {batch_size}")
+         if accumulation <= 0:
+             raise ValueError(f"accumulation must be positive, got {accumulation}")
++        if beam_width > 1:
++            # The beam block reuses the shared rollout once per step and runs the
++            # patch pipeline (merge→rank→apply) K times; it currently requires
++            # accumulation==1 and the default `patch` update mode (the SSB case).
++            if accumulation != 1:
++                raise ValueError(
++                    f"optimizer.beam_width>1 requires train.accumulation==1, "
++                    f"got accumulation={accumulation}"
++                )
++            if update_mode != "patch":
++                raise ValueError(
++                    "optimizer.beam_width>1 currently supports only "
++                    f"optimizer.skill_update_mode='patch', got {update_mode!r}"
++                )
+ 
+         train_size = _resolve_train_size(cfg, dataloader)
+         steps_per_epoch = math.ceil(train_size / (batch_size * accumulation))
+@@ -928,6 +989,15 @@
+         # ── Training loop ────────────────────────────────────────────────
+         t_loop_start = time.time()
+ 
++        # Beam-K target-call accounting (running across steps; folded into the
++        # final summary). For beam_width==1 these track the official single-track
++        # rollouts/evals exactly. ``target_test_evals`` is incremented at final
++        # eval below.
++        target_train_rollouts = 0   # ① shared train rollouts (one per step)
++        target_probe_rollouts = 0   # behavior-screen train-probe rollouts
++        target_sel_evals = 0        # selection-set evals actually paid (cache misses)
++        target_test_evals = 0       # final test-set evals (valid_unseen)
++
+         if resume_from > total_steps:
+             print(f"\n  [skip] all {total_steps} steps complete — jumping to evaluation")
+ 
+@@ -1037,44 +1107,65 @@
+                     all_rollout_results.extend(rollout_results)
+                     print(f"    [1/6 done] hard={r_hard:.4f} soft={r_soft:.4f}")
+ 
+-                    # ② REFLECT ────────────────────────────────────────────
+-                    t_phase = time.time()
++                    # Build step context from buffer (shared by reflect / beam)
++                    step_buffer_context = _format_step_buffer(step_buffer)
+                     pred_dir = os.path.join(rollout_dir, "predictions")
+ 
+-                    # Build step context from buffer
+-                    step_buffer_context = _format_step_buffer(step_buffer)
+-
+-                    raw_patches = adapter.reflect(
+-                        rollout_results, current_skill, batch_dir,
+-                        prediction_dir=pred_dir, patches_dir=patches_dir,
+-                        random_seed=batch_seed,
+-                        step_buffer_context=step_buffer_context,
+-                        meta_skill_context=active_meta_skill,
+-                    )
+-                    failure_patches, success_patches = _normalise_patches(
+-                        raw_patches,
+-                        update_mode=update_mode,
+-                    )
+-                    all_failure_patches.extend(failure_patches)
+-                    all_success_patches.extend(success_patches)
+-                    all_raw_patches.extend(raw_patches)
+-                    total_reflect_time += time.time() - t_phase
+-
+-                    print(
+-                        f"    [2/6 done] failure_patches={len(failure_patches)} "
+-                        f"success_patches={len(success_patches)}"
+-                    )
+-
+-                    # Track per-batch stats
+-                    accum_rollout_stats.append({
+-                        "batch_idx": a,
+-                        "batch_seed": batch_seed,
+-                        "n_envs": len(rollout_results),
+-                        "hard": r_hard,
+-                        "soft": r_soft,
+-                        "n_failure_patches": len(failure_patches),
+-                        "n_success_patches": len(success_patches),
+-                    })
++                    if beam_width == 1:
++                        # ② REFLECT ────────────────────────────────────────
++                        # (K=1: original inline reflect — unchanged.)
++                        t_phase = time.time()
++                        raw_patches = adapter.reflect(
++                            rollout_results, current_skill, batch_dir,
++                            prediction_dir=pred_dir, patches_dir=patches_dir,
++                            random_seed=batch_seed,
++                            step_buffer_context=step_buffer_context,
++                            meta_skill_context=active_meta_skill,
++                        )
++                        failure_patches, success_patches = _normalise_patches(
++                            raw_patches,
++                            update_mode=update_mode,
++                        )
++                        all_failure_patches.extend(failure_patches)
++                        all_success_patches.extend(success_patches)
++                        all_raw_patches.extend(raw_patches)
++                        total_reflect_time += time.time() - t_phase
++
++                        print(
++                            f"    [2/6 done] failure_patches={len(failure_patches)} "
++                            f"success_patches={len(success_patches)}"
++                        )
++
++                        # Track per-batch stats
++                        accum_rollout_stats.append({
++                            "batch_idx": a,
++                            "batch_seed": batch_seed,
++                            "n_envs": len(rollout_results),
++                            "hard": r_hard,
++                            "soft": r_soft,
++                            "n_failure_patches": len(failure_patches),
++                            "n_success_patches": len(success_patches),
++                        })
++                    else:
++                        # Beam (K>1): defer reflect to the per-candidate loop on
++                        # the SHARED rollout evidence. accumulation==1 is enforced
++                        # above, so this body runs exactly once → capture context.
++                        beam_rollout_results = rollout_results
++                        beam_batch_dir = batch_dir
++                        beam_pred_dir = pred_dir
++                        beam_patches_dir = patches_dir
++                        beam_batch_seed = batch_seed
++                        beam_train_env = train_env
++                        beam_step_buffer_context = step_buffer_context
++                        accum_rollout_stats.append({
++                            "batch_idx": a,
++                            "batch_seed": batch_seed,
++                            "n_envs": len(rollout_results),
++                            "hard": r_hard,
++                            "soft": r_soft,
++                            "n_failure_patches": 0,
++                            "n_success_patches": 0,
++                        })
+ 
+                 # ── End of accumulation loop ─────────────────────────────
+ 
+@@ -1102,237 +1193,596 @@
+                         f"from {accumulation} batches"
+                     )
+ 
+-                # ── No patches? Skip ─────────────────────────────────────
+-                if not all_failure_patches and not all_success_patches:
+-                    step_rec["action"] = "skip_no_patches"
+-                    step_rec["current_score"] = current_score
+-                    step_rec["best_score"] = best_score
+-                    step_rec["best_step"] = best_step
+-                    step_rec["skill_len"] = len(current_skill)
+-                    step_rec["wall_time_s"] = round(time.time() - step_t0, 1)
+-                    history.append(step_rec)
+-                    _save_history(out_root, history)
+-                    _save_skill(out_root, global_step, current_skill)
+-                    _persist_runtime_state(global_step)
+-                    with open(os.path.join(step_dir, "step_record.json"), "w") as f:
+-                        json.dump(step_rec, f, indent=2, ensure_ascii=False)
+-                    print("    [skip] no usable patches — skill unchanged")
+-                    continue
+-
+-                # ③ AGGREGATE ──────────────────────────────────────────────
+-                t_phase = time.time()
+-                merged_patch = merge_patches(
+-                    current_skill, all_failure_patches, all_success_patches,
+-                    batch_size=merge_bs, verbose=True,
+-                    workers=cfg["analyst_workers"],
+-                    update_mode=update_mode,
+-                    meta_skill_context=active_meta_skill,
+-                )
+-                with open(os.path.join(step_dir, "merged_patch.json"), "w") as f:
+-                    json.dump(merged_patch, f, ensure_ascii=False, indent=2)
+-
+-                merged_items = get_payload_items(merged_patch, update_mode)
+-                n_edits_merged = len(merged_items)
+-                step_rec["n_edits_merged"] = n_edits_merged
+-                step_rec["timing"]["aggregate_s"] = round(time.time() - t_phase, 1)
+-                print(f"    [3/6 done] merged {n_edits_merged} {payload_label(update_mode)}")
+-
+-                # ④ SELECT ─────────────────────────────────────────────────
+-                t_phase = time.time()
+-                lr_decision = None
+-                if is_full_rewrite_minibatch_mode(update_mode):
+-                    edit_budget = None
+-                    ranked_patch = merged_patch
+-                    ranked_items = merged_items
+-                    n_edits_ranked = len(ranked_items)
+-                    step_rec["n_edits_ranked"] = n_edits_ranked
+-                    step_rec["edit_budget"] = None
+-                    step_rec["lr_control_mode"] = "none"
+-                    with open(os.path.join(step_dir, "ranked_edits.json"), "w") as f:
+-                        json.dump(ranked_patch, f, ensure_ascii=False, indent=2)
+-                else:
+-                    if lr_control_mode == "autonomous":
+-                        lr_decision = decide_autonomous_learning_rate(
+-                            skill_content=current_skill,
+-                            merged_patch=merged_patch,
+-                            update_mode=update_mode,
+-                            rollout_hard=agg_hard,
+-                            rollout_soft=agg_soft,
+-                            rollout_n=total_n,
+-                            step_buffer_context=step_buffer_context,
+-                            meta_skill_context=active_meta_skill,
+-                        )
+-                        edit_budget = int(lr_decision["learning_rate"])
+-                        with open(os.path.join(step_dir, "lr_decision.json"), "w") as f:
+-                            json.dump(lr_decision, f, ensure_ascii=False, indent=2)
+-                        with open(os.path.join(out_root, "lr_history.jsonl"), "a") as f:
+-                            f.write(json.dumps({
+-                                "step": global_step,
+-                                "epoch": epoch,
+-                                **lr_decision,
+-                            }, ensure_ascii=False) + "\n")
+-                    else:
+-                        edit_budget = scheduler.step()
+-                    ranked_patch = rank_and_select(
+-                        current_skill, merged_patch,
+-                        max_edits=edit_budget,
++                # Beam-K accounting: one shared train rollout was paid this step.
++                target_train_rollouts += 1
++
++                if beam_width == 1:
++                    # ── No patches? Skip ─────────────────────────────────────
++                    if not all_failure_patches and not all_success_patches:
++                        step_rec["action"] = "skip_no_patches"
++                        step_rec["current_score"] = current_score
++                        step_rec["best_score"] = best_score
++                        step_rec["best_step"] = best_step
++                        step_rec["skill_len"] = len(current_skill)
++                        step_rec["wall_time_s"] = round(time.time() - step_t0, 1)
++                        history.append(step_rec)
++                        _save_history(out_root, history)
++                        _save_skill(out_root, global_step, current_skill)
++                        _persist_runtime_state(global_step)
++                        with open(os.path.join(step_dir, "step_record.json"), "w") as f:
++                            json.dump(step_rec, f, indent=2, ensure_ascii=False)
++                        print("    [skip] no usable patches — skill unchanged")
++                        continue
++
++                    # ③ AGGREGATE ──────────────────────────────────────────────
++                    t_phase = time.time()
++                    merged_patch = merge_patches(
++                        current_skill, all_failure_patches, all_success_patches,
++                        batch_size=merge_bs, verbose=True,
++                        workers=cfg["analyst_workers"],
+                         update_mode=update_mode,
+                         meta_skill_context=active_meta_skill,
+                     )
+-                    with open(os.path.join(step_dir, "ranked_edits.json"), "w") as f:
+-                        json.dump(ranked_patch, f, ensure_ascii=False, indent=2)
+-
+-                    ranked_items = get_payload_items(ranked_patch, update_mode)
+-                    n_edits_ranked = len(ranked_items)
+-                    step_rec["n_edits_ranked"] = n_edits_ranked
++                    with open(os.path.join(step_dir, "merged_patch.json"), "w") as f:
++                        json.dump(merged_patch, f, ensure_ascii=False, indent=2)
++
++                    merged_items = get_payload_items(merged_patch, update_mode)
++                    n_edits_merged = len(merged_items)
++                    step_rec["n_edits_merged"] = n_edits_merged
++                    step_rec["timing"]["aggregate_s"] = round(time.time() - t_phase, 1)
++                    print(f"    [3/6 done] merged {n_edits_merged} {payload_label(update_mode)}")
++
++                    # ④ SELECT ─────────────────────────────────────────────────
++                    t_phase = time.time()
++                    lr_decision = None
++                    if is_full_rewrite_minibatch_mode(update_mode):
++                        edit_budget = None
++                        ranked_patch = merged_patch
++                        ranked_items = merged_items
++                        n_edits_ranked = len(ranked_items)
++                        step_rec["n_edits_ranked"] = n_edits_ranked
++                        step_rec["edit_budget"] = None
++                        step_rec["lr_control_mode"] = "none"
++                        with open(os.path.join(step_dir, "ranked_edits.json"), "w") as f:
++                            json.dump(ranked_patch, f, ensure_ascii=False, indent=2)
++                    else:
++                        if lr_control_mode == "autonomous":
++                            lr_decision = decide_autonomous_learning_rate(
++                                skill_content=current_skill,
++                                merged_patch=merged_patch,
++                                update_mode=update_mode,
++                                rollout_hard=agg_hard,
++                                rollout_soft=agg_soft,
++                                rollout_n=total_n,
++                                step_buffer_context=step_buffer_context,
++                                meta_skill_context=active_meta_skill,
++                            )
++                            edit_budget = int(lr_decision["learning_rate"])
++                            with open(os.path.join(step_dir, "lr_decision.json"), "w") as f:
++                                json.dump(lr_decision, f, ensure_ascii=False, indent=2)
++                            with open(os.path.join(out_root, "lr_history.jsonl"), "a") as f:
++                                f.write(json.dumps({
++                                    "step": global_step,
++                                    "epoch": epoch,
++                                    **lr_decision,
++                                }, ensure_ascii=False) + "\n")
++                        else:
++                            edit_budget = scheduler.step()
++                        ranked_patch = rank_and_select(
++                            current_skill, merged_patch,
++                            max_edits=edit_budget,
++                            update_mode=update_mode,
++                            meta_skill_context=active_meta_skill,
++                        )
++                        with open(os.path.join(step_dir, "ranked_edits.json"), "w") as f:
++                            json.dump(ranked_patch, f, ensure_ascii=False, indent=2)
++
++                        ranked_items = get_payload_items(ranked_patch, update_mode)
++                        n_edits_ranked = len(ranked_items)
++                        step_rec["n_edits_ranked"] = n_edits_ranked
++                        step_rec["edit_budget"] = edit_budget
++                        step_rec["lr_control_mode"] = lr_control_mode
++                        if lr_decision is not None:
++                            step_rec["lr_decision"] = lr_decision
++                    step_rec["timing"]["select_s"] = round(time.time() - t_phase, 1)
++
++                    support_counts = [
++                        item.get("support_count", 0) for item in ranked_items if isinstance(item, dict)
++                    ]
++                    step_rec["support_counts"] = support_counts
++                    if is_full_rewrite_minibatch_mode(update_mode):
++                        print(
++                            f"    [4/6 SELECT] skipped LR/select; "
++                            f"using {n_edits_ranked} merged {payload_label(update_mode)}"
++                        )
++                    else:
++                        print(
++                            f"    [4/6 SELECT] "
++                            f"{n_edits_merged} -> {n_edits_ranked} {payload_label(update_mode)} "
++                            f"(budget={edit_budget}, lr_control={lr_control_mode})"
++                        )
++
++                    # ⑤ UPDATE ─────────────────────────────────────────────────
++                    t_phase = time.time()
++                    rewrite_result = None
++                    if update_mode == "rewrite_from_suggestions":
++                        rewrite_result = rewrite_skill_from_suggestions(
++                            current_skill,
++                            ranked_patch,
++                            step_buffer_context=step_buffer_context,
++                            env=cfg.get("env"),
++                            reasoning_effort=rewrite_reasoning_effort,
++                            max_completion_tokens=rewrite_max_completion_tokens,
++                        )
++                        if rewrite_result and rewrite_result.get("new_skill"):
++                            candidate_skill = rewrite_result["new_skill"]
++                            apply_report = []
++                            with open(os.path.join(step_dir, "rewrite_result.json"), "w") as f:
++                                json.dump(rewrite_result, f, ensure_ascii=False, indent=2)
++                        else:
++                            candidate_skill = current_skill
++                            apply_report = []
++                    elif is_full_rewrite_minibatch_mode(update_mode):
++                        skill_candidates = get_payload_items(ranked_patch, update_mode)
++                        selected_candidate = next(
++                            (
++                                item for item in skill_candidates
++                                if isinstance(item, dict) and str(item.get("new_skill", "")).strip()
++                            ),
++                            None,
++                        )
++                        if selected_candidate:
++                            candidate_skill = str(selected_candidate["new_skill"]).rstrip() + "\n"
++                            apply_report = []
++                            rewrite_result = {
++                                "reasoning": ranked_patch.get("reasoning", ""),
++                                "change_summary": selected_candidate.get("change_summary", []),
++                                "title": selected_candidate.get("title", ""),
++                                "source_type": selected_candidate.get("source_type", ""),
++                            }
++                            with open(os.path.join(step_dir, "full_rewrite_result.json"), "w") as f:
++                                json.dump(
++                                    {
++                                        "selected_candidate": selected_candidate,
++                                        "merged_patch": ranked_patch,
++                                    },
++                                    f,
++                                    ensure_ascii=False,
++                                    indent=2,
++                                )
++                        else:
++                            candidate_skill = current_skill
++                            apply_report = []
++                    else:
++                        candidate_skill, apply_report = apply_patch_with_report(current_skill, ranked_patch)
++                    with open(os.path.join(step_dir, "candidate_skill.md"), "w") as f:
++                        f.write(candidate_skill)
++                    if apply_report:
++                        with open(os.path.join(step_dir, "edit_apply_report.json"), "w") as f:
++                            json.dump(apply_report, f, indent=2, ensure_ascii=False)
++
++                    cand_hash = skill_hash(candidate_skill)
++                    step_rec["candidate_hash"] = cand_hash
++                    step_rec["candidate_skill_len"] = len(candidate_skill)
++                    if rewrite_result:
++                        step_rec["rewrite_change_summary"] = rewrite_result.get("change_summary", [])
++                    if apply_report:
++                        step_rec["edit_apply_summary"] = {
++                            "total": len(apply_report),
++                            "applied": sum(
++                                1 for row in apply_report if str(row.get("status", "")).startswith("applied")
++                            ),
++                            "skipped": sum(
++                                1 for row in apply_report if str(row.get("status", "")).startswith("skipped")
++                            ),
++                            "errors": sum(
++                                1 for row in apply_report if row.get("status") == "error"
++                            ),
++                        }
++                    step_rec["timing"]["update_s"] = round(time.time() - t_phase, 1)
++                    if (
++                        update_mode == "rewrite_from_suggestions"
++                        and rewrite_result is None
++                    ) or (
++                        is_full_rewrite_minibatch_mode(update_mode)
++                        and rewrite_result is None
++                    ):
++                        step_rec["action"] = "skip_no_rewrite"
++                        step_rec["current_score"] = current_score
++                        step_rec["best_score"] = best_score
++                        step_rec["best_step"] = best_step
++                        step_rec["skill_len"] = len(current_skill)
++                        step_rec["wall_time_s"] = round(time.time() - step_t0, 1)
++                        history.append(step_rec)
++                        _save_history(out_root, history)
++                        _save_skill(out_root, global_step, current_skill)
++                        _persist_runtime_state(global_step)
++                        with open(os.path.join(step_dir, "step_record.json"), "w") as f:
++                            json.dump(step_rec, f, indent=2, ensure_ascii=False)
++                        print("    [skip] no usable rewrite generated — skill unchanged")
++                        continue
++                    print(
++                        f"    [5/6 UPDATE] "
++                        f"skill_len {len(current_skill)} -> {len(candidate_skill)}"
++                    )
++
++                    # ⑥ EVALUATE ───────────────────────────────────────────────
++                    t_phase = time.time()
++                    if cand_hash in sel_cache:
++                        cand_hard, cand_soft = sel_cache[cand_hash]
++                        print(
++                            f"    [6/6 EVALUATE] "
++                            f"cache hit {cand_hash}: hard={cand_hard:.4f}"
++                        )
++                    else:
++                        sel_env, sel_n = _build_eval_env(
++                            split="valid_seen",
++                            env_num=cfg["sel_env_num"],
++                            seed=seed,
++                        )
++                        print(f"    [6/6 EVALUATE] selection items={sel_n}")
++                        sel_eval_dir = os.path.join(step_dir, "selection_eval")
++                        sel_results = adapter.rollout(sel_env, candidate_skill, sel_eval_dir)
++                        cand_hard, cand_soft = compute_score(sel_results)
++                        sel_cache[cand_hash] = (cand_hard, cand_soft)
++
++                    step_rec["selection_hard"] = cand_hard
++                    step_rec["selection_soft"] = cand_soft
++                else:
++                    # ════════════════════════════════════════════════════════
++                    # Guarded Beam-K block (beam_width > 1). One SHARED rollout
++                    # (phase ①, already done above) feeds K independent
++                    # reflect→merge→rank→apply passes with spaced seeds; the K
++                    # candidates are screened, the survivors get the sel-eval, and
++                    # the best-of-K passes the EXISTING strict gate below exactly
++                    # as a single candidate would. accumulation==1 and
++                    # update_mode=='patch' are enforced at config time.
++                    # See repro/official/BEAM-K-plan.md.
++                    # ════════════════════════════════════════════════════════
++                    from qd.budget import BehaviorCandidate, deduplicate_by_behavior
++                    from qd.descriptor import descriptor as _beam_descriptor
++
++                    t_phase = time.time()
++                    edit_budget = scheduler.step()  # hoisted: one LR step / step
+                     step_rec["edit_budget"] = edit_budget
+                     step_rec["lr_control_mode"] = lr_control_mode
+-                    if lr_decision is not None:
+-                        step_rec["lr_decision"] = lr_decision
+-                step_rec["timing"]["select_s"] = round(time.time() - t_phase, 1)
+-
+-                support_counts = [
+-                    item.get("support_count", 0) for item in ranked_items if isinstance(item, dict)
+-                ]
+-                step_rec["support_counts"] = support_counts
+-                if is_full_rewrite_minibatch_mode(update_mode):
++
+                     print(
+-                        f"    [4/6 SELECT] skipped LR/select; "
+-                        f"using {n_edits_ranked} merged {payload_label(update_mode)}"
++                        f"    [2-5/6 BEAM] width={beam_width} screen={beam_screen} "
++                        f"(budget={edit_budget}, seed_offset={beam_seed_offset})"
+                     )
+-                else:
++
++                    # ── Per-candidate proposal loop (shared evidence) ────────
++                    # Behavior-preserving parallelization (acceleration branch).
++                    # Each candidate's reflect→merge→rank→apply is independent:
++                    # seed_k is a pure function of k, it reads ONLY the shared
++                    # read-only rollout evidence (beam_rollout_results /
++                    # beam_pred_dir / current_skill) and writes ONLY to its own
++                    # beam_k{k}/ dir. So the K candidates run concurrently via
++                    # _run_rollouts_parallel, which returns results in k order →
++                    # beam_cands is byte-identical to the serial order → identical
++                    # screen / winner / final skill (proven by
++                    # qd/tests/test_beam_proposal_parallel.py). The token tracker
++                    # is thread-safe; each worker returns its OWN merge wall-time
++                    # so the main thread sums it (no cross-thread += race).
++                    def _propose_one(k):
++                        seed_k = beam_batch_seed + k * beam_seed_offset
++                        cand_dir = os.path.join(step_dir, f"beam_k{k}")
++                        os.makedirs(cand_dir, exist_ok=True)
++
++                        # ② REFLECT (seed_k) on the shared rollout ───────────
++                        raw_patches_k = adapter.reflect(
++                            beam_rollout_results, current_skill, cand_dir,
++                            prediction_dir=beam_pred_dir,
++                            patches_dir=os.path.join(cand_dir, "patches"),
++                            random_seed=seed_k,
++                            step_buffer_context=beam_step_buffer_context,
++                            meta_skill_context=active_meta_skill,
++                        )
++                        fp_k, sp_k = _normalise_patches(raw_patches_k, update_mode=update_mode)
++                        if not fp_k and not sp_k:
++                            # A k with no patches is dropped (not a whole-step skip).
++                            print(f"      [beam k={k}] no patches — dropped")
++                            return None
++
++                        # ③ AGGREGATE ────────────────────────────────────────
++                        t_merge = time.time()
++                        merged_k = merge_patches(
++                            current_skill, fp_k, sp_k,
++                            batch_size=merge_bs, verbose=False,
++                            workers=cfg["analyst_workers"],
++                            update_mode=update_mode,
++                            meta_skill_context=active_meta_skill,
++                        )
++                        merge_dt = time.time() - t_merge
++                        with open(os.path.join(cand_dir, "merged_patch.json"), "w") as f:
++                            json.dump(merged_k, f, ensure_ascii=False, indent=2)
++                        n_merged_k = len(get_payload_items(merged_k, update_mode))
++
++                        # ④ SELECT (hoisted edit_budget) ─────────────────────
++                        ranked_k = rank_and_select(
++                            current_skill, merged_k,
++                            max_edits=edit_budget,
++                            update_mode=update_mode,
++                            meta_skill_context=active_meta_skill,
++                        )
++                        with open(os.path.join(cand_dir, "ranked_edits.json"), "w") as f:
++                            json.dump(ranked_k, f, ensure_ascii=False, indent=2)
++                        ranked_items_k = get_payload_items(ranked_k, update_mode)
++
++                        # ⑤ UPDATE (apply) ───────────────────────────────────
++                        cand_skill_k, apply_report_k = apply_patch_with_report(
++                            current_skill, ranked_k,
++                        )
++                        with open(os.path.join(cand_dir, "candidate_skill.md"), "w") as f:
++                            f.write(cand_skill_k)
++                        if apply_report_k:
++                            with open(os.path.join(cand_dir, "edit_apply_report.json"), "w") as f:
++                                json.dump(apply_report_k, f, indent=2, ensure_ascii=False)
++                        cand_hash_k = skill_hash(cand_skill_k)
++                        print(
++                            f"      [beam k={k}] seed={seed_k} "
++                            f"merged={n_merged_k} ranked={len(ranked_items_k)} "
++                            f"hash={cand_hash_k} len={len(cand_skill_k)}"
++                        )
++                        return {
++                            "k": k,
++                            "skill": cand_skill_k,
++                            "hash": cand_hash_k,
++                            "ranked_patch": ranked_k,
++                            "ranked_items": ranked_items_k,
++                            "apply_report": apply_report_k,
++                            "n_merged": n_merged_k,
++                            "merge_dt": merge_dt,
++                        }
++
++                    # K candidates concurrently; results come back in k order, so
++                    # beam_cands (after dropping no-patch Nones) matches the serial
++                    # order exactly → deterministic screen + winner + final skill.
++                    # INVARIANT: the phase-① shared rollout above is a synchronous,
++                    # blocking call that FULLY writes beam_pred_dir before this
++                    # dispatch, so the K workers only READ a now-static predictions
++                    # dir (read-read, no concurrent writer) → reflect's
++                    # half-written-JSON retry stays dormant and the reflect input is
++                    # byte-identical to serial. Do NOT move reflect to overlap a live
++                    # rollout writer without turning that silent skip into a hard
++                    # fail (else a dropped trajectory would silently change results).
++                    _proposed = _run_rollouts_parallel(list(range(beam_width)), _propose_one)
++                    beam_cands = [c for c in _proposed if c is not None]
++                    total_merge_time = sum(c["merge_dt"] for c in beam_cands)
++
++                    proposal_wall_s = time.time() - t_phase
++                    # NOTE: under parallelism reflect_s/aggregate_s are no longer a
++                    # clean wall-clock split (per-candidate merge wall-times overlap).
++                    # aggregate_s = SUM of per-candidate merge compute (not wall);
++                    # proposal_wall_s = true wall-time of the whole parallel phase.
++                    step_rec["timing"]["reflect_s"] = round(max(proposal_wall_s - total_merge_time, 0.0), 1)
++                    step_rec["timing"]["aggregate_s"] = round(total_merge_time, 1)
++                    step_rec["timing"]["select_s"] = 0.0
++                    step_rec["timing"]["update_s"] = 0.0
++                    step_rec["timing"]["proposal_wall_s"] = round(proposal_wall_s, 1)
++                    step_rec["n_proposed"] = len(beam_cands)
++
++                    # ── No candidate produced any patch/rewrite? Skip step ───
++                    if not beam_cands:
++                        step_rec["action"] = "skip_no_patches"
++                        step_rec["current_score"] = current_score
++                        step_rec["best_score"] = best_score
++                        step_rec["best_step"] = best_step
++                        step_rec["skill_len"] = len(current_skill)
++                        step_rec["wall_time_s"] = round(time.time() - step_t0, 1)
++                        history.append(step_rec)
++                        _save_history(out_root, history)
++                        _save_skill(out_root, global_step, current_skill)
++                        _persist_runtime_state(global_step)
++                        with open(os.path.join(step_dir, "step_record.json"), "w") as f:
++                            json.dump(step_rec, f, indent=2, ensure_ascii=False)
++                        print("    [skip] beam produced no usable candidates — skill unchanged")
++                        continue
++
++                    # ── SCREEN → survivors ───────────────────────────────────
++                    # none: keep all (distinct by list position); hash: dedup by
++                    # skill_hash; behavior: train-probe descriptor dedup.
++                    t_screen = time.time()
++                    if beam_screen == "none":
++                        survivors = list(beam_cands)
++                    elif beam_screen == "hash":
++                        survivors = []
++                        seen_h: set[str] = set()
++                        for c in beam_cands:
++                            if c["hash"] in seen_h:
++                                continue
++                            seen_h.add(c["hash"])
++                            survivors.append(c)
++                    else:  # behavior
++                        # Train-probe each candidate on beam_probe_n train items →
++                        # trajectory descriptor → behavior-dedup (drop collisions).
++                        # deduplicate_by_behavior keeps one representative per
++                        # behavior cell/radius; we then map the kept skill_hashes
++                        # back to candidates, walking beam_cands in proposal order
++                        # so hash-identical candidates resolve to the lowest k.
++                        probe_items = list(beam_train_env)[:beam_probe_n]
++                        # Parallelize the K probe rollouts (each is API-bound and
++                        # writes to its own beam_k{k}/probe dir). Descriptor
++                        # assembly below stays serial in proposal order so the
++                        # behavior-dedup result is deterministic.
++                        def _probe_one(c):
++                            probe_dir = os.path.join(step_dir, f"beam_k{c['k']}", "probe")
++                            return adapter.rollout(probe_items, c["skill"], probe_dir)
++
++                        probe_results_list = _run_rollouts_parallel(beam_cands, _probe_one)
++                        bcs: list = []
++                        for c, probe_results in zip(beam_cands, probe_results_list):
++                            target_probe_rollouts += len(probe_results)
++                            probe_pred_dir = os.path.join(
++                                step_dir, f"beam_k{c['k']}", "probe", "predictions",
++                            )
++                            trajs = []
++                            for r in probe_results:
++                                code_path = os.path.join(
++                                    probe_pred_dir, str(r.get("id", "")), "code.py",
++                                )
++                                code = ""
++                                if os.path.exists(code_path):
++                                    with open(code_path, encoding="utf-8") as cf:
++                                        code = cf.read()
++                                trajs.append({"code": code, "n_turns": r.get("n_turns", 1)})
++                            d = _beam_descriptor(trajs) if trajs else None
++                            b = d.b if d is not None else (0.0, 0.0)
++                            cell = d.cell if d is not None else 0
++                            bcs.append(BehaviorCandidate(skill=c["skill"], b=b, cell=cell))
++                        kept_hashes = {
++                            bc.skill_hash for bc in deduplicate_by_behavior(bcs, 0.0)
++                        }
++                        survivors = []
++                        used_hashes: set[str] = set()
++                        for c in beam_cands:
++                            if c["hash"] in kept_hashes and c["hash"] not in used_hashes:
++                                survivors.append(c)
++                                used_hashes.add(c["hash"])
++
++                    step_rec["n_screened"] = len(beam_cands) - len(survivors)
++                    step_rec["timing"]["screen_s"] = round(time.time() - t_screen, 1)
+                     print(
+-                        f"    [4/6 SELECT] "
+-                        f"{n_edits_merged} -> {n_edits_ranked} {payload_label(update_mode)} "
+-                        f"(budget={edit_budget}, lr_control={lr_control_mode})"
++                        f"    [beam screen={beam_screen}] "
++                        f"{len(beam_cands)} → {len(survivors)} survivors "
++                        f"(dropped {step_rec['n_screened']})"
+                     )
+ 
+-                # ⑤ UPDATE ─────────────────────────────────────────────────
+-                t_phase = time.time()
+-                rewrite_result = None
+-                if update_mode == "rewrite_from_suggestions":
+-                    rewrite_result = rewrite_skill_from_suggestions(
+-                        current_skill,
+-                        ranked_patch,
+-                        step_buffer_context=step_buffer_context,
+-                        env=cfg.get("env"),
+-                        reasoning_effort=rewrite_reasoning_effort,
+-                        max_completion_tokens=rewrite_max_completion_tokens,
++                    # ── SEL-EVAL survivors (reuse sel_cache by hash) ─────────
++                    # Parallelize the survivor selection rollouts. Cache-misses are
++                    # deduplicated by skill_hash (first-seen = lowest k, matching
++                    # the serial loop's cache-fill order), evaluated concurrently,
++                    # then the cache is filled single-threaded — no cache race, and
++                    # target_sel_evals counts one per unique miss exactly as before.
++                    t_phase = time.time()
++                    miss_cands: list[dict] = []
++                    seen_miss: set[str] = set()
++                    for c in survivors:
++                        h = c["hash"]
++                        if h in sel_cache or h in seen_miss:
++                            continue
++                        seen_miss.add(h)
++                        miss_cands.append(c)
++
++                    sel_n = None
++                    if miss_cands:
++                        sel_env, sel_n = _build_eval_env(
++                            split="valid_seen",
++                            env_num=cfg["sel_env_num"],
++                            seed=seed,
++                        )
++
++                        def _sel_one(c):
++                            sel_eval_dir = os.path.join(
++                                step_dir, f"beam_k{c['k']}", "selection_eval",
++                            )
++                            return compute_score(
++                                adapter.rollout(sel_env, c["skill"], sel_eval_dir)
++                            )
++
++                        miss_scores = _run_rollouts_parallel(miss_cands, _sel_one)
++                        for c, (c_hard, c_soft) in zip(miss_cands, miss_scores):
++                            sel_cache[c["hash"]] = (c_hard, c_soft)
++                            target_sel_evals += 1
++                        print(
++                            f"      [beam sel] evaluated {len(miss_cands)} unique "
++                            f"candidate(s) in parallel (items={sel_n})"
++                        )
++
++                    scored: list[dict] = []
++                    for c in survivors:
++                        c_hard, c_soft = sel_cache[c["hash"]]
++                        c["sel_hard"] = c_hard
++                        c["sel_soft"] = c_soft
++                        c["gate_score"] = select_gate_score(
++                            c_hard, c_soft, gate_metric, gate_mixed_weight,
++                        )
++                        scored.append(c)
++                        print(
++                            f"      [beam sel k={c['k']}] hash={c['hash']} "
++                            f"hard={c_hard:.4f}"
++                        )
++
++                    step_rec["n_scored"] = len(scored)
++                    step_rec["effective_width"] = len(scored)
++                    step_rec["timing"]["evaluate_s"] = round(time.time() - t_phase, 1)
++
++                    # ── BEST survivor: argmax gate-score, ties → lowest k ────
++                    best_cand = min(
++                        scored, key=lambda c: (-c["gate_score"], c["k"]),
+                     )
+-                    if rewrite_result and rewrite_result.get("new_skill"):
+-                        candidate_skill = rewrite_result["new_skill"]
+-                        apply_report = []
+-                        with open(os.path.join(step_dir, "rewrite_result.json"), "w") as f:
+-                            json.dump(rewrite_result, f, ensure_ascii=False, indent=2)
+-                    else:
+-                        candidate_skill = current_skill
+-                        apply_report = []
+-                elif is_full_rewrite_minibatch_mode(update_mode):
+-                    skill_candidates = get_payload_items(ranked_patch, update_mode)
+-                    selected_candidate = next(
+-                        (
+-                            item for item in skill_candidates
+-                            if isinstance(item, dict) and str(item.get("new_skill", "")).strip()
++                    step_rec["winner_rank"] = best_cand["k"]
++                    step_rec["beam"] = {
++                        "n_proposed": step_rec["n_proposed"],
++                        # behavior screen probes EVERY proposed candidate (then dedups).
++                        "n_probe_rollouts": (
++                            len(beam_cands) * len(probe_items) if beam_screen == "behavior" else 0
+                         ),
+-                        None,
++                        "n_screened": step_rec["n_screened"],
++                        "n_scored": step_rec["n_scored"],
++                        "effective_width": step_rec["effective_width"],
++                        "winner_rank": best_cand["k"],
++                        "screen": beam_screen,
++                        "width": beam_width,
++                        "candidates": [
++                            {
++                                "k": c["k"],
++                                "hash": c["hash"],
++                                "sel_hard": c.get("sel_hard"),
++                                "sel_soft": c.get("sel_soft"),
++                                "gate_score": c.get("gate_score"),
++                                "scored": "gate_score" in c,
++                            }
++                            for c in beam_cands
++                        ],
++                    }
++
++                    # ── Bind the winner into the shared single-candidate vars ─
++                    # so the EXISTING gate + downstream consume it as today.
++                    candidate_skill = best_cand["skill"]
++                    cand_hash = best_cand["hash"]
++                    cand_hard = best_cand["sel_hard"]
++                    cand_soft = best_cand["sel_soft"]
++                    ranked_patch = best_cand["ranked_patch"]
++                    ranked_items = best_cand["ranked_items"]
++                    apply_report = best_cand["apply_report"]
++                    n_edits_merged = best_cand["n_merged"]
++                    n_edits_ranked = len(ranked_items)
++
++                    step_rec["candidate_hash"] = cand_hash
++                    step_rec["candidate_skill_len"] = len(candidate_skill)
++                    step_rec["n_edits_merged"] = n_edits_merged
++                    step_rec["n_edits_ranked"] = n_edits_ranked
++                    step_rec["support_counts"] = [
++                        item.get("support_count", 0)
++                        for item in ranked_items if isinstance(item, dict)
++                    ]
++                    if apply_report:
++                        step_rec["edit_apply_summary"] = {
++                            "total": len(apply_report),
++                            "applied": sum(
++                                1 for row in apply_report
++                                if str(row.get("status", "")).startswith("applied")
++                            ),
++                            "skipped": sum(
++                                1 for row in apply_report
++                                if str(row.get("status", "")).startswith("skipped")
++                            ),
++                            "errors": sum(
++                                1 for row in apply_report if row.get("status") == "error"
++                            ),
++                        }
++                    # Winner's candidate_skill.md at the step root (mirrors K=1 I/O).
++                    with open(os.path.join(step_dir, "candidate_skill.md"), "w") as f:
++                        f.write(candidate_skill)
++                    step_rec["selection_hard"] = cand_hard
++                    step_rec["selection_soft"] = cand_soft
++                    print(
++                        f"    [6/6 BEAM] winner k={best_cand['k']} "
++                        f"hash={cand_hash} gate_score={best_cand['gate_score']:.4f} "
++                        f"(effective_width={step_rec['effective_width']})"
+                     )
+-                    if selected_candidate:
+-                        candidate_skill = str(selected_candidate["new_skill"]).rstrip() + "\n"
+-                        apply_report = []
+-                        rewrite_result = {
+-                            "reasoning": ranked_patch.get("reasoning", ""),
+-                            "change_summary": selected_candidate.get("change_summary", []),
+-                            "title": selected_candidate.get("title", ""),
+-                            "source_type": selected_candidate.get("source_type", ""),
+-                        }
+-                        with open(os.path.join(step_dir, "full_rewrite_result.json"), "w") as f:
+-                            json.dump(
+-                                {
+-                                    "selected_candidate": selected_candidate,
+-                                    "merged_patch": ranked_patch,
+-                                },
+-                                f,
+-                                ensure_ascii=False,
+-                                indent=2,
+-                            )
+-                    else:
+-                        candidate_skill = current_skill
+-                        apply_report = []
+-                else:
+-                    candidate_skill, apply_report = apply_patch_with_report(current_skill, ranked_patch)
+-                with open(os.path.join(step_dir, "candidate_skill.md"), "w") as f:
+-                    f.write(candidate_skill)
+-                if apply_report:
+-                    with open(os.path.join(step_dir, "edit_apply_report.json"), "w") as f:
+-                        json.dump(apply_report, f, indent=2, ensure_ascii=False)
+-
+-                cand_hash = skill_hash(candidate_skill)
+-                step_rec["candidate_hash"] = cand_hash
+-                step_rec["candidate_skill_len"] = len(candidate_skill)
+-                if rewrite_result:
+-                    step_rec["rewrite_change_summary"] = rewrite_result.get("change_summary", [])
+-                if apply_report:
+-                    step_rec["edit_apply_summary"] = {
+-                        "total": len(apply_report),
+-                        "applied": sum(
+-                            1 for row in apply_report if str(row.get("status", "")).startswith("applied")
+-                        ),
+-                        "skipped": sum(
+-                            1 for row in apply_report if str(row.get("status", "")).startswith("skipped")
+-                        ),
+-                        "errors": sum(
+-                            1 for row in apply_report if row.get("status") == "error"
+-                        ),
+-                    }
+-                step_rec["timing"]["update_s"] = round(time.time() - t_phase, 1)
+-                if (
+-                    update_mode == "rewrite_from_suggestions"
+-                    and rewrite_result is None
+-                ) or (
+-                    is_full_rewrite_minibatch_mode(update_mode)
+-                    and rewrite_result is None
+-                ):
+-                    step_rec["action"] = "skip_no_rewrite"
+-                    step_rec["current_score"] = current_score
+-                    step_rec["best_score"] = best_score
+-                    step_rec["best_step"] = best_step
+-                    step_rec["skill_len"] = len(current_skill)
+-                    step_rec["wall_time_s"] = round(time.time() - step_t0, 1)
+-                    history.append(step_rec)
+-                    _save_history(out_root, history)
+-                    _save_skill(out_root, global_step, current_skill)
+-                    _persist_runtime_state(global_step)
+-                    with open(os.path.join(step_dir, "step_record.json"), "w") as f:
+-                        json.dump(step_rec, f, indent=2, ensure_ascii=False)
+-                    print("    [skip] no usable rewrite generated — skill unchanged")
+-                    continue
+-                print(
+-                    f"    [5/6 UPDATE] "
+-                    f"skill_len {len(current_skill)} -> {len(candidate_skill)}"
+-                )
+-
+-                # ⑥ EVALUATE ───────────────────────────────────────────────
+-                t_phase = time.time()
+-                if cand_hash in sel_cache:
+-                    cand_hard, cand_soft = sel_cache[cand_hash]
+-                    print(
+-                        f"    [6/6 EVALUATE] "
+-                        f"cache hit {cand_hash}: hard={cand_hard:.4f}"
+-                    )
+-                else:
+-                    sel_env, sel_n = _build_eval_env(
+-                        split="valid_seen",
+-                        env_num=cfg["sel_env_num"],
+-                        seed=seed,
+-                    )
+-                    print(f"    [6/6 EVALUATE] selection items={sel_n}")
+-                    sel_eval_dir = os.path.join(step_dir, "selection_eval")
+-                    sel_results = adapter.rollout(sel_env, candidate_skill, sel_eval_dir)
+-                    cand_hard, cand_soft = compute_score(sel_results)
+-                    sel_cache[cand_hash] = (cand_hard, cand_soft)
+-
+-                step_rec["selection_hard"] = cand_hard
+-                step_rec["selection_soft"] = cand_soft
+ 
+                 gate = evaluate_gate(
+                     candidate_skill=candidate_skill,
+@@ -1578,8 +2028,14 @@
+                     t_slow = time.time()
+                     prev_rollout_dir = os.path.join(slow_dir, "rollout_prev")
+                     curr_rollout_dir = os.path.join(slow_dir, "rollout_curr")
+-                    results_prev = adapter.rollout(slow_env, prev_skill, prev_rollout_dir)
+-                    results_curr = adapter.rollout(slow_env, current_skill, curr_rollout_dir)
++                    # Behavior-preserving parallelization (acceleration branch):
++                    # the prev/curr slow-update rollouts are independent (different
++                    # skills, separate out dirs, shared read-only slow_env) → run
++                    # them concurrently. Returned in input order [prev, curr].
++                    results_prev, results_curr = _run_rollouts_parallel(
++                        [(prev_skill, prev_rollout_dir), (current_skill, curr_rollout_dir)],
++                        lambda p: adapter.rollout(slow_env, p[0], p[1]),
++                    )
+ 
+                     prev_hard, _ = compute_score(results_prev)
+                     curr_hard, _ = compute_score(results_curr)
+@@ -1938,6 +2394,7 @@
+             print(f"  Test items: {test_n}")
+             baseline_test_dir = os.path.join(out_root, "test_eval_baseline")
+             baseline_test_results = adapter.rollout(test_env, skill_init, baseline_test_dir)
++            target_test_evals += 1
+             baseline_test_hard, baseline_test_soft = compute_score(baseline_test_results)
+             baseline_buckets = _compute_task_type_buckets(baseline_test_results, task_types)
+             print("\n  === Baseline Test Results (S_0) ===")
+@@ -1972,6 +2429,7 @@
+             print(f"  Test items: {test_n2}")
+             test_dir = os.path.join(out_root, "test_eval")
+             test_results = adapter.rollout(test_env2, best_skill, test_dir)
++            target_test_evals += 1
+             test_hard, test_soft = compute_score(test_results)
+             best_buckets = _compute_task_type_buckets(test_results, task_types)
+             print("\n  === Best Skill Test Results ===")
+@@ -2025,9 +2483,41 @@
+                     "current_score_at_epoch_end": epoch_records[-1].get("current_score", 0.0),
+                 })
+ 
++        # Guarded Beam-K summary (Phase 2). For beam_width==1 this reports the
++        # official single-track config and the target-call accounting; the beam
++        # per-step metrics aggregate only over steps that actually ran the beam.
++        beam_steps = [h for h in history if "beam" in h]
++        beam_summary = {
++            "beam_width": beam_width,
++            "beam_screen": beam_screen,
++            "beam_seed_offset": beam_seed_offset,
++            "beam_probe_n": beam_probe_n,
++            "target_train_rollouts": target_train_rollouts,
++            "target_probe_rollouts": target_probe_rollouts,
++            "target_sel_evals": target_sel_evals,
++            "target_test_evals": target_test_evals,
++            "n_proposed_total": sum(int(h.get("n_proposed", 0)) for h in beam_steps),
++            "n_screened_total": sum(int(h.get("n_screened", 0)) for h in beam_steps),
++            "n_scored_total": sum(int(h.get("n_scored", 0)) for h in beam_steps),
++            "effective_width_mean": (
++                round(
++                    sum(int(h.get("effective_width", 0)) for h in beam_steps)
++                    / len(beam_steps),
++                    3,
++                )
++                if beam_steps
++                else None
++            ),
++            "winner_rank_counts": {
++                str(r): sum(1 for h in beam_steps if h.get("winner_rank") == r)
++                for r in sorted({int(h.get("winner_rank", 0)) for h in beam_steps})
++            },
++        }
++
+         summary = {
+             "version": "skillopt-0.1.0",
+             "config": _redact_cfg(cfg),
++            "beam": beam_summary,
+             "baseline_selection_hard": sel_cache.get(
+                 skill_hash(skill_init), (None, None),
+             )[0],
+--- a/skillopt/config.py
++++ b/skillopt/config.py
+@@ -119,6 +119,13 @@
+     "optimizer.slow_update_gate_with_selection": "slow_update_gate_with_selection",
+     "optimizer.longitudinal_pair_policy": "longitudinal_pair_policy",
+     "optimizer.use_meta_skill": "use_meta_skill",
++    # Guarded Beam-K (Phase 2). All default to behavior-preserving values in the
++    # trainer (beam_width=1 ⇒ identical to official SkillOpt), so omitting them
++    # from a config reproduces today's behavior. See repro/official/BEAM-K-plan.md.
++    "optimizer.beam_width": "beam_width",
++    "optimizer.beam_screen": "beam_screen",
++    "optimizer.beam_seed_offset": "beam_seed_offset",
++    "optimizer.beam_probe_n": "beam_probe_n",
+     "evaluation.use_gate": "use_gate",
+     "evaluation.gate_metric": "gate_metric",
+     "evaluation.gate_mixed_weight": "gate_mixed_weight",
+--- a/configs/spreadsheetbench/default.yaml
++++ b/configs/spreadsheetbench/default.yaml
+@@ -14,6 +14,13 @@
+ 
+ optimizer:
+   learning_rate: 4
++  # Guarded Beam-K (Phase 2) — best-of-K proposal width inside the official
++  # schedule. Defaults below are behavior-preserving: beam_width=1 ⇒ byte/behavior
++  # identical to official SkillOpt (the 0.507 baseline). See repro/official/BEAM-K-plan.md.
++  beam_width: 1            # K proposals per step (1 = official SkillOpt)
++  beam_screen: none        # none | hash | behavior (survivor screen before sel-eval)
++  beam_seed_offset: 1000   # reflect seed spacing per candidate: seed_k = batch_seed + k*offset
++  beam_probe_n: 8          # train-probe items for the behavior-descriptor screen
+ 
+ evaluation:
+   sel_env_num: 0

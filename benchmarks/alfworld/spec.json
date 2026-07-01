@@ -1,0 +1,21 @@
+{
+  "name": "alfworld",
+  "task_file": "data/raw/alfworld/tasks.jsonl",
+  "output_dir": "outputs/alfworld",
+  "command": [
+    "<python>",
+    "SkillOpt/scripts/train.py",
+    "--config",
+    "configs/alfworld/default.yaml",
+    "--num_epochs",
+    "4",
+    "--split_dir",
+    "data/alfworld_sel_v18",
+    "--cfg-options",
+    "evaluation.gate_select=sage",
+    "evaluation.sage_loss_weight=2",
+    "evaluation.sage_regression_tau=1"
+  ],
+  "env": {},
+  "description": "Reproducible launcher scaffold for ALFWorld tasks."
+}
